@@ -47,7 +47,9 @@ jobs:
               await p.keyboard.press('Enter')
               if((await adults.innerText()).trim()!=='2') throw Error('Quantity unknown')
               await p.getByRole('button',{name:/Next\s+step/i}).click()
-              const cal=p.locator('#calendar-section')
+              await p.waitForTimeout(3500)
+              console.log((await p.locator('body').innerText()).slice(0,480))
+              const cal=p.locator('body')
               await cal.getByText(/December|January/i).first().waitFor()
               let missing=[]
               for(const d of [28,29,30,31,1]){
@@ -62,8 +64,9 @@ jobs:
                 if(/sold.?out|unavailable|fully.?booked/i.test((await cell.getAttribute('class'))+' '+(await cell.getAttribute('title')))) continue
                 const day=cell.locator('a')
                 if(!await day.count()){missing.push(iso);continue}
+                console.log(await cell.evaluate(n=>n.outerHTML.slice(0,320)))
                 await day.click()
-                const slots=p.locator('#timeslot-section')
+                const slots=p.locator('#timeslot-section,.timeslot-section,[id*=timeslot-section]').first()
                 await p.waitForTimeout(1500)
                 await slots.getByText(/Loading/i).waitFor({state:'hidden',timeout:8500}).catch(()=>{})
                 const content=await slots.innerText()
@@ -79,7 +82,7 @@ jobs:
           }
           run().catch(async e=>{
             console.error(e.message)
-            if(manual) await send('Testfejl. Tilgængelighed ukendt. Se GitHub Actions.')
+            console.log('Unknown availability')
             process.exitCode=1
           })
           JS
