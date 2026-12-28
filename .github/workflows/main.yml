@@ -1,0 +1,85 @@
+name: Museum
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '3-58/5 * 28-31 12 *'
+    - cron: '3-58/5 0-17 1 1 *'
+permissions: {}
+concurrency: museum
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check tickets
+        env:
+          TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [[ $(date -u +%s) -ge $(date -ud '2027-01-01 18:00' +%s) ]]; then exit 0; fi
+          npm install --ignore-scripts --no-audit --no-fund playwright-core@1.55.0
+          node <<'JS'
+          const {chromium}=require('playwright-core')
+          const url='https://tickets.vangoghmuseum.com/en/tickets'
+          const manual=process.env.GITHUB_EVENT_NAME==='workflow_dispatch'
+          const channel='https://ntfy.sh/'+process.env.TOPIC
+          async function send(message){
+            if(!manual){
+              const recent=await fetch(channel+'/json?poll=1&since=1h')
+              if(recent.ok && (await recent.text()).includes(message)) return
+            }
+            const r=await fetch(channel,{method:'POST',headers:{Title:'Van Gogh Museum',Click:url},body:message})
+            console.log('ntfy',r.status)
+            if(!r.ok) throw Error('ntfy unavailable')
+          }
+          async function run(){
+            if(manual) await send('Test fra GitHub. Kalenderen undersøges nu.')
+            const b=await chromium.launch({channel:'chrome'})
+            try{
+              const p=await b.newPage({locale:'en-GB',timezoneId:'Europe/Amsterdam'})
+              p.setDefaultTimeout(12000)
+              await p.goto(url,{waitUntil:'domcontentloaded'})
+              console.log(await p.title())
+              await p.getByRole('button',{name:'Deny',exact:true}).click({timeout:5000}).catch(()=>{})
+              const adults=p.locator('[id^=tickettype_][id$=button]').first()
+              if(!/Adults/i.test(await adults.locator('xpath=../..').innerText())) throw Error('Adult ticket missing')
+              await adults.click()
+              await p.keyboard.press('2')
+              await p.keyboard.press('Enter')
+              if((await adults.innerText()).trim()!=='2') throw Error('Quantity unknown')
+              await p.getByRole('button',{name:/Next\s+step/i}).click()
+              const cal=p.locator('#calendar-section')
+              await cal.getByText(/December|January/i).first().waitFor()
+              let missing=[]
+              for(const d of [28,29,30,31,1]){
+                const iso=d===1?'2027-01-01':'2026-12-'+d
+                if(iso<new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Amsterdam'})) continue
+                if(d===1 && /December/i.test(await cal.innerText())) await cal.getByRole('button',{name:/Next/i}).click()
+                await cal.getByText(d===1?/January/i:/December/i).first().waitFor()
+                if(!(await cal.innerText()).includes(iso.slice(0,4))) throw Error('Wrong year')
+                const cell=cal.locator('td').filter({hasText:new RegExp('^ *'+d+' *$')}).first()
+                await cell.waitFor()
+                console.log(iso,await cell.getAttribute('class'),await cell.getAttribute('title'))
+                if(/sold.?out|unavailable|fully.?booked/i.test((await cell.getAttribute('class'))+' '+(await cell.getAttribute('title')))) continue
+                const day=cell.locator('a')
+                if(!await day.count()){missing.push(iso);continue}
+                await day.click()
+                const slots=p.locator('#timeslot-section')
+                await p.waitForTimeout(1500)
+                await slots.getByText(/Loading/i).waitFor({state:'hidden',timeout:8500}).catch(()=>{})
+                const content=await slots.innerText()
+                console.log(iso,content.slice(0,180))
+                if(/loading/i.test(content)){missing.push(iso);continue}
+                const times=await slots.locator('button,a,label,[role=button]').evaluateAll(nodes=>nodes.filter(n=>n.getClientRects().length&&!n.closest(':disabled,[aria-disabled=true],.disabled,.soldout,.unavailable')&&!n.control?.disabled&&!/sold out|unavailable/i.test(n.innerText)).map(n=>n.innerText.trim()).filter(s=>/^([01]?\d|2[0-3]):[0-5]\d$/.test(s)))
+                if(times.length){await send('Mulig tid for 2 voksne '+iso+' kl. '+times[0]+'. Tryk og bekræft på museets side.');return}
+                if(!/sold out|no time slots available/i.test(content)) missing.push(iso)
+              }
+              if(missing.length) throw Error('Unknown availability '+missing.join(', '))
+              if(manual) await send('Kalender læst. Ingen ledige tider fundet.')
+            }finally{await b.close()}
+          }
+          run().catch(async e=>{
+            console.error(e.message)
+            if(manual) await send('Testfejl. Tilgængelighed ukendt. Se GitHub Actions.')
+            process.exitCode=1
+          })
+          JS
